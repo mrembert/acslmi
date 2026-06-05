@@ -1,0 +1,489 @@
+---
+title: "Creating a Function to Access ACS Age, Sex, Race and Ethnicity Data"
+format: html
+editor: visual
+---
+
+## The Source Data
+
+We want to use the `tidycensus` R package to pull data on Age, Sex, and Race/Ethnicity. We have a couple of different tables we can look at. The S0101 table is a "subject" table which has more refined or calculated valuse, while table B01001 (as well as its companions, like B01001A) give us a more raw breakout of the data.
+
+## Initial Data Pull
+
+Let's start by pulling up the data for the B01001 table with `tidycensus::get_acs()` function, which is our bread-and butter way to get this data. Note: you will need a Census API key to use this (as well as most data pulls from the Census Bureau). You can get one for free here: <https://api.census.gov/data/key_signup.html>
+
+One way to explore this data is to look at the table at data.census.gov. Here's the B01001 table: <https://data.census.gov/table/ACSDT1Y2024.B01001>
+
+When using `get_acs()` you can pull data for a specific variable or for a full table. Let's grab the B01001 table to see what we've got.
+
+```{r}
+library(tidycensus)
+library(tidyverse)
+
+acs_download <- get_acs(
+  geography = "state", # This says "get data at the statewide level"
+  state = "NV", #This tells us to grab the data for a specific state (Optional)
+  survey = "acs1", # This tells us to grab the 1-year ACS.
+  year = 2024, # This tells us to get data for 2024.  ACS data is always based around years, not months or quarters
+  table = "B01001" # This is the table we want to see
+)
+
+head(acs_download, 10)
+```
+
+Examining this data, we have the GEOID / state FIPS code, the state name, the variable ID, the numeric estimate and the margin of error. What we don't know is what this data actually represents. This is a common sticking point with the ACS structure. To work with the data, unless we are *very* familiar with the variables, we need to get identifying data about those variables. We can do that with `tidycensus::load_variables()`. We need to provide the year and the dataset we want variables for - those should match what we pulled above.
+
+```{r}
+variables <- load_variables(year = 2024, dataset = "acs1")
+
+head(variables, 10)
+```
+
+This gives us the variable ID, a variable label, and the variable concept, so this is a help. A few observations about this data.
+
+1.  In addition to the B01001 table we pulled, there are also other tables that break out race/ethnic details in the same way.
+
+2.  There are almost 37,000 rows in this table! `load_variables()` gives you **every** variable in a given survey. We'll need to filter this down to work with it.
+
+3.  When `get_acs()` returns the variable ID, is calls the column "variable" but when `load_variables()` does it, it calls the column "name."
+
+We can combine the variable names with the data download using a left join. Using a left join will keep all the records from the first data set, but add in matching columns from the second dataset only for rows that match. This is important because we have over 37,000 variables in the 1-Year ACS.
+
+```{r}
+b01001_merged <- acs_download |>
+  left_join(variables, by = c("variable" = "name"))
+
+head(b01001_merged, 10)
+```
+
+This is good, but I've lost all the race and ethnicity data I know is out there, because I only downloaded B01001 before, not B01001A, B01001B, etc. Let's try downloading a couple tables at once!
+
+```{r}
+#| eval: false
+b01001_download <- get_acs(
+  geography = "state", # This says "get data at the statewide level"
+  state = "NV", #This tells us to grab the data for a specific state (Optional)
+  survey = "acs1", # This tells us to grab the 1-year ACS.
+  year = 2024, # This tells us to get data for 2024.  ACS data is always based around years, not months or quarters
+  table = c("B01001", "B01001A") # This is the table we want to see
+)
+```
+
+Oops! I can't download multiple tables in one function call with `get_acs()`. I now have a couple options. I can either:
+
+1.  Loop across a list of all the tables I want to download and combine the results, or
+
+2.  Provide `get_acs()` with a list of the variables I want (it **will** let me pass multiple single variables, but that could be a long list.
+
+**Either** of these approaches will work! But since we have everything we need, let's take approach #2. Fortunately, I can get a list of every variable mentioning B01001 from my existing `variables` object:
+
+```{r}
+b01001_vars <- variables |>
+  filter(str_detect(name, "B01001")) |>
+  pull(name)
+
+length(b01001_vars)
+
+b01001_vars[1]
+```
+
+Now I have `b01001_vars`, a handy list of all the variable IDs that include "B01001", which will include all the subsidiary tables. Let's get a more complete data set and merge in the variable names!
+
+```{r}
+b01001_download <- get_acs(
+  geography = "state", # This says "get data at the statewide level"
+  state = "NV", #This tells us to grab the data for a specific state (Optional)
+  survey = "acs1", # This tells us to grab the 1-year ACS.
+  year = 2024, # This tells us to get data for 2024.  ACS data is always based around years, not months or quarters
+  variables = b01001_vars # This is the table we want to see
+) |>
+  left_join(variables, by = c("variable" = "name"))
+
+head(b01001_download, 10)
+```
+
+We can verify we have all the tables we wanted by looking at the unique "Concepts" in the data:
+
+```{r}
+unique(b01001_download$concept)
+```
+
+## Turning it into a Function
+
+Now that we have a process that's working, let's turn it into a function. In one place, here is our full, condensed, workflow (with the data exploration steps removed):
+
+```{r}
+library(tidycensus)
+library(tidyverse)
+
+variables <- load_variables(year = 2024, dataset = "acs1")
+
+b01001_download <- get_acs(
+  geography = "state",
+  state = "NV",
+  survey = "acs1",
+  year = 2024,
+  variables = b01001_vars # Now grabbing this whole list of variables
+)
+
+b01001_merged <- b01001_download |>
+  left_join(variables, by = c("variable" = "name"))
+```
+
+What else might we want to do? We will need to specify a few things for certain because they affect the variable definitions we retrieve:
+
+1.  We need to know if we want the 1-year or 5-year ACS
+2.  We need to specify the year for which we are pulling the data.
+
+Let's turn this working code into a function! We will start off by coming up with a function name. Then, we will include the required things we need to specify as **parameters** for the function. Then, we'll include those parameters in the operation of the function itself. Finally, we'll tell the function what to "spit out" when it runs.
+
+```{r}
+library(tidycensus)
+library(tidyverse)
+
+# Creating the function and defining required parameters
+get_acs_age_data <- function(acs_year, acs_dataset) {
+  # Running the same code as above, but substituting in acs_year and acs_dataset
+  variables <- load_variables(year = acs_year, dataset = acs_dataset)
+
+  b01001_download <- get_acs(
+    geography = "state",
+    state = "NV",
+    survey = acs_dataset,
+    year = acs_year,
+    variables = b01001_vars
+  )
+
+  b01001_merged <- b01001_download |>
+    left_join(variables, by = c("variable" = "name"))
+
+  # Telling the function what to give us back
+  return(b01001_merged)
+}
+```
+
+If you run the code above you get... nothing. All we've done so far is define the function - the process for R to follow. But we have nto told it to actually follow that process yet. Let's do that!
+
+```{r}
+test <- get_acs_age_data(acs_year = 2024, acs_dataset = "acs1")
+
+head(test, 10)
+```
+
+Great! We are able to pull the same data with a function. So... what does this give us?
+
+1.  Consolidated code. We can now run any year or any survey for this data with a single prompt.
+2.  Easier editing. If there are things we want to change, we can change them in one place alone.
+
+There are a few more quality-of-life improvements we can make to this code, and now that everything is in a function, it's a lot easier to do that.
+
+1.  What if we don't only want Nevada data?
+2.  What if we want a different geography (county, MSA, PUMA, census place? ZIP code area)?
+3.  What if we want to return a shapefile with the data for mapping?
+
+We could try to hard-code all of these options. But we're going to use a super power in function development: `...`
+
+The ellipsis allows us to \*\*pass\* function parameters down deeper into our code. This allows us to specify options within our call to `get_acs()` within the function by including them as a part of our new `get_acs_age_data()` function. Here's the modified version, including the `...` and removing the hard-coded references to Nevada as a state filter and to only statewide geographies.
+
+We'll make one other change, including the parameters for ACS year and ACS Survey in the returned data, so that once we start working with it, we know where it came from.
+
+```{r}
+# Creating the function and defining required parameters
+get_acs_age_data <- function(acs_year, acs_dataset, ...) {
+  # Running the same code as above, but substituting in acs_year and acs_dataset
+  variables <- load_variables(year = acs_year, dataset = acs_dataset)
+
+  b01001_download <- get_acs(
+    survey = acs_dataset,
+    year = acs_year,
+    variables = b01001_vars,
+    ...
+  )
+
+  b01001_merged <- b01001_download |>
+    left_join(variables, by = c("variable" = "name")) |>
+    mutate(survey_year = acs_year, survey_used = acs_dataset)
+
+  # Telling the function what to give us back
+  return(b01001_merged)
+}
+
+test_function <- get_acs_age_data(
+  acs_year = 2024,
+  acs_dataset = "acs1",
+  state = "NV",
+  geography = "state"
+)
+```
+
+At this point we have a working data-access function, but the output is still hard to analyze because ACS labels are hierarchical strings. Instead of jumping directly to a polished helper, we'll prototype the parsing logic inline with `dplyr` first. That keeps each transformation visible, which is useful both for teaching and for deciding what to extract into reusable package functions.
+
+#### Parse B01001 labels with dplyr
+
+```{r}
+b01001_clean <- test |>
+  filter(str_detect(variable, "^B01001[A-Z]?_")) |>
+  mutate(
+    label_clean = str_squish(label),
+    label_depth = str_count(label_clean, "!!") + 1,
+    label_level_1 = str_extract(label_clean, "^[^!]+"),
+    label_level_2 = str_match(label_clean, "^[^!]+!!([^!]+)")[, 2],
+    label_level_3 = str_match(label_clean, "^[^!]+!![^!]+!!([^!]+)")[, 2],
+    label_level_4 = str_match(label_clean, "^[^!]+!![^!]+!![^!]+!!([^!]+)")[,
+      2
+    ],
+    sex = case_when(
+      str_detect(label_clean, "!!Male:") ~ "Male",
+      str_detect(label_clean, "!!Female:") ~ "Female",
+      TRUE ~ "Total"
+    ),
+    age_group = case_when(
+      !is.na(label_level_4) ~ label_level_4,
+      TRUE ~ "Total"
+    )
+  ) |>
+  # Remove trailing colons from all label levels
+  mutate(
+    across(starts_with("label_level_"), ~ str_remove(., ":$")),
+    age_group = str_remove(age_group, ":$")
+  ) |>
+  # Extract race/ethnicity from concept using string in ()
+  mutate(
+    race_ethnicity_detail = str_extract(concept, "(?<=\\().*(?=\\))"),
+    race_ethnicity_detail = ifelse(
+      is.na(race_ethnicity_detail),
+      "Total",
+      race_ethnicity_detail
+    )
+  ) |>
+  # Keep only final variables, drop helper columns
+  select(
+    GEOID,
+    NAME,
+    variable,
+    estimate,
+    moe,
+    sex,
+    age_group,
+    race_ethnicity_detail
+  )
+
+head(b01001_clean, 15)
+```
+
+
+This first parsing block is intentionally specific to B01001. It gives us a concrete, testable baseline. The next step is to separate what is general (label structure) from what is table-specific (for example, how to derive `sex` and `age_group`).
+
+#### How this generalizes to other ACS tables
+
+In package terms, we can generalize this in three steps: (1) inspect label structure by table family, (2) build a reusable parser that creates `label_level_1`, `label_level_2`, and so on, and (3) layer table-family-specific cleaning functions on top.
+
+```{r}
+identify_label_structure <- function(
+  data,
+  variable_col = "variable",
+  label_col = "label"
+) {
+  data |>
+    mutate(
+      table_family = str_extract(.data[[variable_col]], "^[A-Z]\\d{5}[A-Z]?"),
+      label_clean = str_squish(.data[[label_col]]),
+      label_depth = str_count(label_clean, "!!") + 1
+    ) |>
+    count(table_family, label_depth, sort = TRUE)
+}
+
+identify_label_structure(test)
+```
+
+Next, we promote the shared parsing logic into `parse_label_levels()`. This function does one job: split labels on `!!`, standardize whitespace, and create dynamic level columns based on observed depth.
+
+```{r}
+parse_label_levels <- function(data, label_col = "label") {
+  out <- data |>
+    mutate(
+      label_clean = str_squish(.data[[label_col]]),
+      label_tokens = str_split(label_clean, "!!"),
+      label_tokens = map(label_tokens, \(x) {
+        x |> str_trim() |> discard(\(y) y == "")
+      }),
+      label_depth = map_int(label_tokens, length)
+    )
+
+  max_depth <- max(out$label_depth, na.rm = TRUE)
+
+  if (is.finite(max_depth) && max_depth > 0) {
+    for (i in seq_len(max_depth)) {
+      out[[paste0("label_level_", i)]] <- map_chr(
+        out$label_tokens,
+        \(x) if (length(x) >= i) x[[i]] else NA_character_
+      )
+    }
+  }
+
+  out |>
+    select(-label_tokens)
+}
+
+b01001_parsed <- test |>
+  filter(str_detect(variable, "^B01001[A-Z]?_")) |>
+  parse_label_levels()
+
+names(test)
+names(b01001_parsed)
+```
+
+
+To check that the parser is genuinely reusable, we apply it to a non-B01001 family (`S0101` from the subject tables). We are not asserting identical semantics across families here; we are testing whether the structural parsing step transfers cleanly.
+
+#### Example on a different table family
+
+```{r}
+subject_variables <- load_variables(year = 2024, dataset = "acs1/subject")
+
+s0101_example <- subject_variables |>
+  filter(str_detect(name, "^S0101")) |>
+  transmute(variable = name, label, concept)
+
+cat("S0101 Example Labels:\n")
+head(unique(s0101_example$label))
+cat("\nB01001 Example Labels:\n")
+head(unique(test$label))
+
+
+s0101_example_parsed <- s0101_example |>
+  parse_label_levels()
+
+cat("Parsed S0101 Example:\n")
+head(s0101_example_parsed, 10)
+```
+
+
+With those building blocks in place, we can compose a domain-specific cleaner for age/sex tables. This is the point where package design becomes clear: generic parser below, specialized cleaner above.
+
+#### Final functions: label cleaning + integrated data pull
+
+```{r}
+create_acs_age_labels <- function(data) {
+  data |>
+    filter(str_detect(variable, "^B01001[A-Z]?_")) |>
+    parse_label_levels() |>
+    mutate(
+      across(starts_with("label_level_"), \(.x) str_remove(.x, ":$")),
+      sex = case_when(
+        str_detect(label_clean, "!!Male:") ~ "Male",
+        str_detect(label_clean, "!!Female:") ~ "Female",
+        TRUE ~ "Total"
+      ),
+      age_group = case_when(
+        !is.na(label_level_4) ~ label_level_4,
+        str_detect(label_clean, "Total population") ~ "Total",
+        TRUE ~ "Total"
+      ),
+      age_group = str_remove(age_group, ":$"),
+      race_ethnicity_detail = str_extract(concept, "(?<=\\().*(?=\\))"),
+      race_ethnicity_detail = ifelse(
+        is.na(race_ethnicity_detail),
+        "Total",
+        race_ethnicity_detail
+      )
+    ) |>
+    select(
+      GEOID,
+      NAME,
+      variable,
+      estimate,
+      moe,
+      sex,
+      age_group,
+      race_ethnicity_detail
+    )
+}
+
+acs_age_data_labels <- create_acs_age_labels(test)
+
+head(acs_age_data_labels, 15)
+```
+
+Finally, we integrate the cleaner into `get_acs_age_data()` through a `clean_labels` argument (default `TRUE`). This preserves flexibility: users can request the fully cleaned analytic output or the raw joined metadata output when they need to debug or extend the parser.
+
+```{r}
+get_acs_age_data <- function(acs_year, acs_dataset, clean_labels = TRUE, ...) {
+  variables <- load_variables(year = acs_year, dataset = acs_dataset)
+
+  b01001_download <- get_acs(
+    survey = acs_dataset,
+    year = acs_year,
+    variables = b01001_vars,
+    ...
+  )
+
+  b01001_merged <- b01001_download |>
+    left_join(variables, by = c("variable" = "name")) |>
+    mutate(survey_year = acs_year, survey_used = acs_dataset)
+
+  if (clean_labels) {
+    return(create_acs_age_labels(b01001_merged))
+  }
+
+  return(b01001_merged)
+}
+
+b01001_clean <- get_acs_age_data(
+  acs_year = 2024,
+  acs_dataset = "acs1",
+  state = "MA",
+  geography = "state"
+)
+
+head(b01001_clean, 15)
+```
+
+#### How our dataframe has changed
+With the updated function, we can now compare the output of our original data pull with the new function. The original data pull gives us the raw variable IDs and labels, while the new function provides a cleaned and structured dataset with separate columns for sex, age group, and race/ethnicity details, making it much easier to analyze and work with the data.
+
+```{r}
+# Replicate functionality above
+test_comp <- get_acs_age_data(
+  acs_year = 2024,
+  acs_dataset = "acs1",
+  state = "Nevada",
+  geography = "state",
+)
+# Check for differences between earlier data and newly-pulled data.
+head(test)
+head(test_comp)
+```
+
+#### Pull data by counties - Use 5-year ACS for small counties
+
+```{r}
+test_county <- get_acs_age_data(
+  acs_year = 2024,
+  acs_dataset = "acs5",
+  state = "Arizona",
+  geography = "county"
+)
+
+head(test_county, 10)
+```
+
+#### Pull data by state legislative districts with shapefiles
+
+```{r}
+test_leg <- get_acs_age_data(
+  acs_year = 2024,
+  acs_dataset = "acs5",
+  state = "MA",
+  geography = "state legislative district (upper chamber)",
+  geometry = TRUE
+)
+```
+
+## References
+
+-   Supported geographies in tidycensus: <https://walker-data.com/tidycensus/articles/basic-usage.html>
+
+-   Get a Census API key: <https://api.census.gov/data/key_signup.html>
+
+-
